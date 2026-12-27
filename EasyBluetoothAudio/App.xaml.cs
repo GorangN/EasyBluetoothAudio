@@ -96,6 +96,7 @@ public partial class App : System.Windows.Application
             var mainWindow = ServiceProvider.GetRequiredService<MainWindow>();
             var mainViewModel = ServiceProvider.GetRequiredService<MainViewModel>();
             _mainViewModel = mainViewModel;
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
             var windowPlacementService = ServiceProvider.GetRequiredService<IWindowPlacementService>();
 
             mainWindow.DataContext = mainViewModel;
@@ -243,6 +244,14 @@ public partial class App : System.Windows.Application
         Current.Shutdown();
     }
 
+    private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs args)
+    {
+        if (args.Mode == PowerModes.Resume)
+        {
+            _ = Dispatcher.InvokeAsync(() => WeakReferenceMessenger.Default.Send(new SystemResumedMessage()));
+        }
+    }
+
     /// <inheritdoc />
     protected override void OnExit(ExitEventArgs e)
     {
@@ -252,6 +261,7 @@ public partial class App : System.Windows.Application
         // associated mixer endpoints (render + capture) before the process exits.
         // Without this, the virtual audio endpoints linger in the Windows Volume Mixer
         // and require a reboot or driver reset to disappear.
+        SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         _refreshTimer?.Stop();
         _mainViewModel?.Dispose();
         ServiceProvider?.GetService<IAudioService>()?.Dispose();

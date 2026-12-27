@@ -66,6 +66,7 @@ internal sealed class NativeAudioPlaybackConnection : IAudioPlaybackConnection
         try
         {
             _connection.StateChanged -= OnStateChanged;
+            AudioConnectionDiagnostics.Write(_deviceId, "before-dispose", $"state={ReadStateForDiagnostics()}");
         }
         finally
         {

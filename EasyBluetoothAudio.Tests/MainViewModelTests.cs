@@ -33,13 +33,13 @@ public class MainViewModelTests
             .ReturnsAsync(AudioConnectionResult.Connected);
     }
 
-    private MainViewModel CreateViewModel()
+    private MainViewModel CreateViewModel(Func<int, CancellationToken, Task>? retryDelay = null)
     {
         return new MainViewModel(_audio.Object, _picker.Object, new UpdateViewModel(_updates.Object),
             new SettingsViewModel(_settings.Object, _startup.Object, _quality.Object, _messenger),
             _settings.Object, _dispatcher.Object, _messenger,
             device => new DeviceConnectionViewModel(device, _audio.Object, _dispatcher.Object, _messenger,
-                (_, token) => Task.Delay(Timeout.Infinite, token)));
+                retryDelay ?? ((_, token) => Task.Delay(Timeout.Infinite, token))));
     }
 
     private static BluetoothDevice Device(string id, string? name = null)
@@ -412,29 +412,35 @@ public class MainViewModelTests
         Assert.Equal("B", Assert.Single(_saved.LastConnectedDevices!).Id);
     }
 
-    /// <summary>Switching sources stops either initial retries or automatic recovery before they can reopen.</summary>
-    /// <param name="duringRecovery">Whether the previous source lost an established route before retrying.</param>
+    /// <summary>Switching sources cancels pending retries before they can reopen the previous device.</summary>
+    /// <param name="action">The action that started the previous source's retry loop.</param>
     /// <returns>A task completing after replacement connection cancels the previous retry loop.</returns>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ConnectAnotherSource_CancelsPreviousRetryLoop(bool duringRecovery)
+    [InlineData("connect")]
+    [InlineData("automatic")]
+    [InlineData("manual")]
+    public async Task ConnectAnotherSource_CancelsPreviousRetryLoop(string action)
     {
         Discover(Device("A"), Device("B"));
         using var viewModel = CreateViewModel();
         await viewModel.RefreshDevicesAsync();
-        if (duringRecovery) { await viewModel.Sources[0].ConnectAsync(); }
+        if (action != "connect")
+        {
+            await viewModel.Sources[0].ConnectAsync();
+        }
         _audio.Setup(service => service.ConnectBluetoothAudioAsync("A", It.IsAny<CancellationToken>()))
             .ReturnsAsync(AudioConnectionResult.Unavailable);
         Task previousAttempt;
-        if (duringRecovery)
+        if (action == "automatic")
         {
             _audio.Raise(service => service.ConnectionLost += null, new DeviceConnectionLostEventArgs("A"));
             previousAttempt = Task.CompletedTask;
         }
         else
         {
-            previousAttempt = viewModel.Sources[0].ConnectAsync();
+            previousAttempt = action == "manual"
+                ? viewModel.Sources[0].ReconnectAsync()
+                : viewModel.Sources[0].ConnectAsync();
         }
         Assert.True(viewModel.Sources[0].IsReconnecting);
         _audio.Invocations.Clear();
@@ -455,10 +461,12 @@ public class MainViewModelTests
     {
         Discover(Device("A"), Device("B"));
         _audio.SetupSequence(service => service.ConnectBluetoothAudioAsync("A", It.IsAny<CancellationToken>()))
-            .ReturnsAsync(AudioConnectionResult.Connected).ReturnsAsync(AudioConnectionResult.Connected)
+            .ReturnsAsync(AudioConnectionResult.Connected)
+            .ReturnsAsync(AudioConnectionResult.Failed)
+            .ReturnsAsync(AudioConnectionResult.Failed)
             .ReturnsAsync(AudioConnectionResult.Failed);
         _audio.Setup(service => service.IsBluetoothPhysicallyConnectedAsync("A")).ReturnsAsync(true);
-        using var viewModel = CreateViewModel();
+        using var viewModel = CreateViewModel((_, _) => Task.CompletedTask);
         await viewModel.RefreshDevicesAsync();
         await viewModel.Sources[0].ConnectAsync();
         await viewModel.Sources[0].ReconnectAsync();
@@ -573,8 +581,8 @@ public class MainViewModelTests
 
         Assert.False(viewModel.Sources[0].IsConnected);
         Assert.True(viewModel.Sources[1].IsConnected);
-        _audio.Verify(service => service.Disconnect("A", "manual-recover", true), Times.Never);
-        _audio.Verify(service => service.Disconnect("B", "manual-recover", true), Times.Once);
+        _audio.Verify(service => service.Disconnect("A", "manual-recover", It.IsAny<bool>()), Times.Never);
+        _audio.Verify(service => service.Disconnect("B", "manual-recover", false), Times.Once);
     }
 
     /// <summary>Pairing cancellation remains ordinary completion and still refreshes discovery.</summary>

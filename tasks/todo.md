@@ -1,5 +1,32 @@
 # Zombie-Peak-Refinement
 
+## Reliable iPhone audio on Windows
+
+### Publish the running iPhone test build
+
+- [x] Identify the running process and compare the application source with its portable PDB.
+- [x] Exclude the experimental playback meter, its dependencies and its tests. Check the Release build and all 223 tests.
+- [x] Check the release diff for unrelated code and verify the source matches the tested snapshot before publication.
+
+All 74 application source checksums match the running build. The generated WPF helper differs on rebuild. Both initial silence and normal pauses were reported as open by Windows. The user confirmed stable sound after the second manual reconnect.
+
+- [x] Pull main and trace startup and recovery. Verify against the connection log and Microsoft Learn.
+- [x] Confirm symptoms and retry limits. Verify the brief covers multiple outputs, awake pauses and sleep.
+- [x] Define regression and hardware checks. Verify each proposed fix has an observable outcome.
+
+### Review
+
+The startup trace showed a successful open released after 45 ms, followed by two failed opens. The new controller keeps that first route. A separate trace shows automatic recovery and a later manual reconnect. There is no evidence of audible sound in the connection log.
+
+- [x] Establish baseline. Verify all 216 Windows tests pass before changes.
+- [x] Keep the first successful open and bound native waits. Verify delayed open, timeout and stale events.
+- [x] Share retries across recovery paths. Verify attempt limits, cancellation and source switching.
+- [x] Check the route on resume. Verify healthy pauses and duplicate notifications leave healthy routes alone.
+- [x] Run the full suite, warning-free build and diff checks.
+- [ ] Compare audible startup, pause and sleep on two outputs with the iPhone. Record actual sound separately from Windows state.
+
+Release build passed with zero warnings and errors. All 223 tests passed, including a simulated first open followed by one manual reconnect with a timeout. The resume check records whether Windows still sees an open route. The installed instance was running during testing, so audible trials on the phone and PC remain pending.
+
 ## Restore the last Retro design before the full redesign
 
 - [x] Identify the redesign boundary in Git. Verify that the WPF files in its parent, `9cbc56f`, match release `v1.3.1` (`a934d2c`).

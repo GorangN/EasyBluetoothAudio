@@ -7,20 +7,61 @@ namespace EasyBluetoothAudio.Tests;
 /// <summary>Verifies native connection outcomes agree with current route state.</summary>
 public class AudioServiceNativeStateTests
 {
+    private static Mock<IAudioPlaybackConnection> CreatePendingRoute()
+    {
+        var route = new Mock<IAudioPlaybackConnection>();
+        route.Setup(connection => connection.StartAsync()).Returns(Task.CompletedTask);
+        route.Setup(connection => connection.OpenAsync()).ReturnsAsync(AudioConnectionResult.Connected);
+        return route;
+    }
+
+    /// <summary>Windows may finish the request before reporting the route as open.</summary>
+    [Fact]
+    public async Task OpenSuccess_AcceptsDelayedOpenedEventOnlyFromCurrentRoute()
+    {
+        var route = CreatePendingRoute();
+        var factory = new Mock<IAudioPlaybackConnectionFactory>();
+        factory.Setup(value => value.TryCreate("A")).Returns(route.Object);
+        using var service = CreateService(factory);
+
+        var attempt = service.ConnectBluetoothAudioAsync("A");
+        Assert.False(attempt.IsCompleted);
+        Assert.False(await service.IsBluetoothDeviceConnectedAsync("A"));
+        route.SetupGet(connection => connection.IsOpen).Returns(true);
+        route.Raise(connection => connection.StateChanged += null, new object(), EventArgs.Empty);
+        Assert.False(attempt.IsCompleted);
+        route.Raise(connection => connection.StateChanged += null, route.Object, EventArgs.Empty);
+
+        Assert.Equal(AudioConnectionResult.Connected, await attempt);
+        Assert.True(await service.IsBluetoothDeviceConnectedAsync("A"));
+        route.Verify(connection => connection.Dispose(), Times.Never);
+    }
+
+    /// <summary>Cancellation while waiting for Opened must immediately release the pending native route.</summary>
+    [Fact]
+    public async Task CancelAfterOpenSuccess_StopsWaitingForNativeState()
+    {
+        var route = CreatePendingRoute();
+        var factory = new Mock<IAudioPlaybackConnectionFactory>();
+        factory.Setup(value => value.TryCreate("A")).Returns(route.Object);
+        using var service = CreateService(factory);
+        using var cancellation = new CancellationTokenSource();
+
+        var attempt = service.ConnectBluetoothAudioAsync("A", cancellation.Token);
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => attempt);
+        route.Verify(connection => connection.Dispose(), Times.Once);
+    }
+
     /// <summary>A successful native request cannot mark an already closed route as connected.</summary>
     [Fact]
     public async Task OpenSuccess_WithClosedNativeState_ReturnsFailedAndReleasesRoute()
     {
-        var dispatcher = new Mock<IDispatcherService>();
-        dispatcher.Setup(service => service.InvokeAsync(It.IsAny<Func<Task>>()))
-            .Returns((Func<Task> action) => action());
-        var route = new Mock<IAudioPlaybackConnection>();
-        route.SetupGet(connection => connection.IsOpen).Returns(false);
-        route.Setup(connection => connection.StartAsync()).Returns(Task.CompletedTask);
-        route.Setup(connection => connection.OpenAsync()).ReturnsAsync(AudioConnectionResult.Connected);
+        var route = CreatePendingRoute();
         var factory = new Mock<IAudioPlaybackConnectionFactory>();
         factory.Setup(value => value.TryCreate("A")).Returns(route.Object);
-        using var service = new TestAudioService(dispatcher.Object, [], factory.Object);
+        using var service = CreateService(factory);
 
         var result = await service.ConnectBluetoothAudioAsync("A");
 
@@ -29,12 +70,39 @@ public class AudioServiceNativeStateTests
         route.Verify(connection => connection.Dispose(), Times.Once);
     }
 
-    private static TestAudioService CreateService(Mock<IAudioPlaybackConnectionFactory> factory)
+    /// <summary>A stalled native call releases the route and cannot claim a later connection on completion.</summary>
+    /// <param name="stallStart">Whether Windows stalls while enabling the route or opening it.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StalledNativeCall_TimesOutAndDiscardsLateSuccess(bool stallStart)
+    {
+        var start = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var open = new TaskCompletionSource<AudioConnectionResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var route = new FakeAudioPlaybackConnection { PendingStart = stallStart ? start : null, PendingOpen = open };
+        var factory = new Mock<IAudioPlaybackConnectionFactory>();
+        factory.SetupSequence(value => value.TryCreate("A")).Returns(route).Returns(new FakeAudioPlaybackConnection());
+        using var service = CreateService(factory, TimeSpan.FromMilliseconds(100));
+
+        var result = await service.ConnectBluetoothAudioAsync("A").WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.Equal(AudioConnectionResult.TimedOut, result);
+        Assert.Equal(1, route.DisposeCount);
+        Assert.Equal(AudioConnectionResult.Connected, await service.ConnectBluetoothAudioAsync("A"));
+        start.SetResult(true);
+        open.SetResult(AudioConnectionResult.Connected);
+        Assert.Equal(!stallStart, route.OpenStarted.Task.IsCompleted);
+        Assert.True(await service.IsBluetoothDeviceConnectedAsync("A"));
+    }
+
+    private static TestAudioService CreateService(Mock<IAudioPlaybackConnectionFactory> factory, TimeSpan? timeout = null)
     {
         var dispatcher = new Mock<IDispatcherService>();
         dispatcher.Setup(service => service.InvokeAsync(It.IsAny<Func<Task>>()))
             .Returns((Func<Task> action) => action());
-        return new TestAudioService(dispatcher.Object, [], factory.Object);
+        return timeout.HasValue
+            ? new TestAudioService(dispatcher.Object, [], factory.Object) { NativeOperationTimeout = timeout.Value }
+            : new TestAudioService(dispatcher.Object, [], factory.Object);
     }
 
     /// <summary>Opening a native route waits for asynchronous Windows sink configuration to finish.</summary>

@@ -14,6 +14,9 @@ public partial class AudioService : IAudioService
     /// <summary>The existing release window between enabling and opening a recently disconnected route.</summary>
     internal const int SettleDelayMs = 5_000;
 
+    private static readonly TimeSpan OpenedStateTimeout = TimeSpan.FromSeconds(1);
+    internal TimeSpan NativeOperationTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
     private readonly IDispatcherService _dispatcherService;
     private readonly IAudioPlaybackConnectionFactory _connectionFactory;
     private readonly object _connectionHandoffSync = new();
@@ -87,6 +90,7 @@ public partial class AudioService : IAudioService
                 }
 
                 connection = nativeConnection;
+                var opened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 stateChangedHandler = (sender, _) =>
                 {
                     if (!ReferenceEquals(sender, nativeConnection))
@@ -95,7 +99,7 @@ public partial class AudioService : IAudioService
                         return;
                     }
 
-                    OnAudioConnectionStateChanged(deviceId, entry, generation, nativeConnection);
+                    OnAudioConnectionStateChanged(deviceId, entry, generation, nativeConnection, opened);
                 };
                 nativeConnection.StateChanged += stateChangedHandler;
                 registered = TryRegisterConnection(deviceId, entry, generation, nativeConnection, stateChangedHandler);
@@ -104,7 +108,7 @@ public partial class AudioService : IAudioService
                     return;
                 }
 
-                await nativeConnection.StartAsync().WaitAsync(cancellationToken);
+                await nativeConnection.StartAsync().WaitAsync(NativeOperationTimeout, cancellationToken);
                 if (settleDelay > 0)
                 {
                     await WaitForSettleAsync(settleDelay, cancellationToken);
@@ -115,7 +119,13 @@ public partial class AudioService : IAudioService
                     return;
                 }
 
-                result = await nativeConnection.OpenAsync().WaitAsync(cancellationToken);
+                result = await nativeConnection.OpenAsync().WaitAsync(NativeOperationTimeout, cancellationToken);
+                if (result == AudioConnectionResult.Connected && !nativeConnection.IsOpen)
+                {
+                    // Windows can return success before the matching Opened notification reaches the app.
+                    AudioConnectionDiagnostics.Write(deviceId, "waiting-for-opened", $"generation={generation}");
+                    await Task.WhenAny(opened.Task, Task.Delay(OpenedStateTimeout, cancellationToken));
+                }
             });
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -144,6 +154,12 @@ public partial class AudioService : IAudioService
         {
             ReleaseIfCurrent(deviceId, entry, generation, "cancelled");
             throw;
+        }
+        catch (TimeoutException)
+        {
+            ReleaseIfCurrent(deviceId, entry, generation, "native-timeout");
+            cancellationToken.ThrowIfCancellationRequested();
+            return AudioConnectionResult.TimedOut;
         }
         catch (Exception ex)
         {
@@ -237,15 +253,26 @@ public partial class AudioService : IAudioService
     }
 
     private void OnAudioConnectionStateChanged(
-        string deviceId, AudioConnectionEntry entry, int generation, IAudioPlaybackConnection connection)
+        string deviceId, AudioConnectionEntry entry, int generation, IAudioPlaybackConnection connection,
+        TaskCompletionSource opened)
     {
         try
         {
             lock (_connectionSync)
             {
                 if (!IsCurrentAttemptCore(deviceId, entry, generation)
-                    || !entry.IsActive || !ReferenceEquals(entry.Connection, connection))
+                    || !ReferenceEquals(entry.Connection, connection))
                 {
+                    return;
+                }
+
+                if (!entry.IsActive)
+                {
+                    if (connection.IsOpen)
+                    {
+                        opened.TrySetResult();
+                    }
+
                     return;
                 }
             }

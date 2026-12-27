@@ -23,7 +23,7 @@ public sealed partial class DeviceConnectionViewModel : ObservableObject, IDispo
     /// <param name="device">The discovered or remembered device identity.</param>
     /// <param name="audioService">The device-scoped audio connection service.</param>
     /// <param name="dispatcherService">The dispatcher for observable state changes.</param>
-    /// <param name="messenger">The messenger used for connection sound notifications.</param>
+    /// <param name="messenger">Receives Windows resume events and sends connection sound notifications.</param>
     public DeviceConnectionViewModel(BluetoothDevice device, IAudioService audioService,
         IDispatcherService dispatcherService, IMessenger messenger)
         : this(device, audioService, dispatcherService, messenger, null)
@@ -38,7 +38,7 @@ public sealed partial class DeviceConnectionViewModel : ObservableObject, IDispo
         _name = device.Name;
         _isAvailable = device.IsConnected;
         _messenger = messenger;
-        _controller = new DeviceConnectionController(Id, audioService, dispatcherService, retryDelay, timeProvider);
+        _controller = new DeviceConnectionController(Id, audioService, dispatcherService, messenger, retryDelay, timeProvider);
         _controller.Changed += OnControllerChanged;
         _controller.ConnectionEstablished += OnConnectionEstablished;
     }
@@ -137,7 +137,7 @@ public sealed partial class DeviceConnectionViewModel : ObservableObject, IDispo
     }
 
     /// <summary>
-    /// Starts connecting with sticky retries, priming only when no other source has a managed route.
+    /// Retries temporary failures until the first successful connection or cancellation.
     /// Startup restoration may call this directly before the device becomes available.
     /// </summary>
     /// <returns>A task completing after connection, cancellation, or a terminal failure.</returns>
@@ -147,7 +147,7 @@ public sealed partial class DeviceConnectionViewModel : ObservableObject, IDispo
         return _controller.ConnectAsync();
     }
 
-    /// <summary>Attempts one manual route recycle, preserving physical-disconnect timing.</summary>
+    /// <summary>Releases the current route once and makes up to three attempts to reconnect.</summary>
     /// <returns>A task completing after connection, cancellation, or manual fallback.</returns>
     [RelayCommand(CanExecute = nameof(CanReconnect))]
     public Task ReconnectAsync()

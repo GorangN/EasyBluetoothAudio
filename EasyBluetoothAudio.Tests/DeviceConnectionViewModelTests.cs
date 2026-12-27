@@ -27,9 +27,9 @@ public class DeviceConnectionViewModelTests
             _audio.Object, _dispatcher.Object, new WeakReferenceMessenger(), retryDelay ?? ((_, _) => Task.CompletedTask));
     }
 
-    /// <summary>Fresh connections prime only their own route before reporting success.</summary>
+    /// <summary>A first successful open must stay active without an immediate disconnect.</summary>
     [Fact]
-    public async Task Connect_PrimesOnceBeforeReportingConnected()
+    public async Task Connect_KeepsFirstSuccessfulRoute()
     {
         using var source = CreateSource();
         var established = 0;
@@ -40,8 +40,8 @@ public class DeviceConnectionViewModelTests
         Assert.True(source.IsConnected);
         Assert.Equal("Connected", source.StatusText);
         Assert.Equal(1, established);
-        _audio.Verify(service => service.Disconnect("A", "startup-prime", true), Times.Once);
-        _audio.Verify(service => service.ConnectBluetoothAudioAsync("A", It.IsAny<CancellationToken>()), Times.Exactly(2));
+        _audio.Verify(service => service.Disconnect("A", It.IsAny<string>(), It.IsAny<bool>()), Times.Never);
+        _audio.Verify(service => service.ConnectBluetoothAudioAsync("A", It.IsAny<CancellationToken>()), Times.Once);
     }
 
     /// <summary>Initial transient failures retain connection intent beyond the old bounded retry count.</summary>
@@ -52,30 +52,51 @@ public class DeviceConnectionViewModelTests
             .ReturnsAsync(AudioConnectionResult.Unavailable)
             .ReturnsAsync(AudioConnectionResult.TimedOut)
             .ReturnsAsync(AudioConnectionResult.Failed)
-            .ReturnsAsync(AudioConnectionResult.Connected)
             .ReturnsAsync(AudioConnectionResult.Connected);
         using var source = CreateSource();
 
         await source.ConnectAsync();
 
         Assert.True(source.IsConnected);
-        _audio.Verify(service => service.ConnectBluetoothAudioAsync("A", It.IsAny<CancellationToken>()), Times.Exactly(5));
+        _audio.Verify(service => service.ConnectBluetoothAudioAsync("A", It.IsAny<CancellationToken>()), Times.Exactly(4));
     }
 
-    /// <summary>A failed startup prime joins sticky retries without priming repeatedly.</summary>
+    /// <summary>A single manual reconnect releases the old route once and retries transient failures.</summary>
     [Fact]
-    public async Task Connect_PrimeFailureRetriesWithoutAnotherPrime()
+    public async Task Reconnect_ThirdAttemptSucceedsAfterOneRelease()
     {
+        using var source = CreateSource();
+        await source.ConnectAsync();
+        _audio.Invocations.Clear();
         _audio.SetupSequence(service => service.ConnectBluetoothAudioAsync("A", It.IsAny<CancellationToken>()))
-            .ReturnsAsync(AudioConnectionResult.Connected)
+            .ReturnsAsync(AudioConnectionResult.TimedOut)
             .ReturnsAsync(AudioConnectionResult.Failed)
             .ReturnsAsync(AudioConnectionResult.Connected);
-        using var source = CreateSource();
 
-        await source.ConnectAsync();
+        await source.ReconnectAsync();
 
         Assert.True(source.IsConnected);
-        _audio.Verify(service => service.Disconnect("A", "startup-prime", true), Times.Once);
+        _audio.Verify(service => service.Disconnect("A", "manual-recover", false), Times.Once);
+        _audio.Verify(service => service.ConnectBluetoothAudioAsync("A", It.IsAny<CancellationToken>()), Times.Exactly(3));
+    }
+
+    /// <summary>Windows denial ends a manual retry sequence immediately, including after a timeout.</summary>
+    [Fact]
+    public async Task Reconnect_SystemDenialStopsRemainingAttempts()
+    {
+        using var source = CreateSource();
+        await source.ConnectAsync();
+        _audio.Invocations.Clear();
+        _audio.SetupSequence(service => service.ConnectBluetoothAudioAsync("A", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(AudioConnectionResult.TimedOut)
+            .ReturnsAsync(AudioConnectionResult.DeniedBySystem)
+            .ReturnsAsync(AudioConnectionResult.Connected);
+
+        await source.ReconnectAsync();
+
+        Assert.False(source.IsConnected);
+        Assert.Contains("Windows", source.ErrorText);
+        _audio.Verify(service => service.ConnectBluetoothAudioAsync("A", It.IsAny<CancellationToken>()), Times.Exactly(2));
     }
 
     /// <summary>System denial ends automatic retry and leaves a manual Connect action.</summary>
@@ -130,7 +151,8 @@ public class DeviceConnectionViewModelTests
 
         Assert.False(source.IsConnected);
         Assert.Equal(0, established);
-        _audio.Verify(service => service.Disconnect("A", "startup-prime", true), Times.Never);
+        _audio.Verify(service => service.Disconnect("A", "user", false), Times.Once);
+        _audio.Verify(service => service.Disconnect("A", It.IsAny<string>(), It.IsAny<bool>()), Times.Once);
     }
 
     /// <summary>Route actions on A leave B's state and native connection untouched.</summary>
@@ -149,7 +171,7 @@ public class DeviceConnectionViewModelTests
         Assert.True(second.ReconnectCommand.CanExecute(null));
         _audio.Verify(service => service.Disconnect("B", It.IsAny<string>(), It.IsAny<bool>()), Times.Never);
         _audio.Verify(service => service.ConnectBluetoothAudioAsync("B", It.IsAny<CancellationToken>()), Times.Never);
-        _audio.Verify(service => service.Disconnect("A", "manual-recover", true), Times.Once);
+        _audio.Verify(service => service.Disconnect("A", "manual-recover", false), Times.Once);
     }
 
     /// <summary>A missing source's sticky retry does not block a different source from opening.</summary>
@@ -178,9 +200,11 @@ public class DeviceConnectionViewModelTests
         await source.ConnectAsync();
         _audio.Setup(service => service.ConnectBluetoothAudioAsync("A", It.IsAny<CancellationToken>())).ReturnsAsync(AudioConnectionResult.Failed);
         _audio.Setup(service => service.IsBluetoothPhysicallyConnectedAsync("A")).ReturnsAsync(true);
+        _audio.Invocations.Clear();
 
         await source.ReconnectAsync();
 
+        _audio.Verify(service => service.ConnectBluetoothAudioAsync("A", It.IsAny<CancellationToken>()), Times.Exactly(3));
         Assert.False(source.IsConnected);
         Assert.True(source.ReconnectCommand.CanExecute(null));
         Assert.False(source.ConnectCommand.CanExecute(null));
@@ -220,7 +244,7 @@ public class DeviceConnectionViewModelTests
         Assert.False(source.ShowReconnectActions);
     }
 
-    /// <summary>Device-tagged loss events restore only the affected source without a second startup prime.</summary>
+    /// <summary>Device-tagged loss events restore only the affected source with one new open.</summary>
     [Fact]
     public async Task ConnectionLost_RecoversOnlyMatchingDevice()
     {
@@ -278,7 +302,6 @@ public class DeviceConnectionViewModelTests
         var predecessor = new TaskCompletionSource<AudioConnectionResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         _audio.SetupSequence(service => service.ConnectBluetoothAudioAsync("A", It.IsAny<CancellationToken>()))
             .Returns(predecessor.Task)
-            .ReturnsAsync(AudioConnectionResult.Connected)
             .ReturnsAsync(AudioConnectionResult.Connected);
         using var source = CreateSource();
         var established = 0;
@@ -292,7 +315,7 @@ public class DeviceConnectionViewModelTests
 
         Assert.True(source.IsConnected);
         Assert.Equal(1, established);
-        _audio.Verify(service => service.Disconnect("A", "startup-prime", true), Times.Once);
+        _audio.Verify(service => service.ConnectBluetoothAudioAsync("A", It.IsAny<CancellationToken>()), Times.Exactly(2));
     }
 
     /// <summary>Concurrent loss notifications share one recovery and remain cancellable.</summary>

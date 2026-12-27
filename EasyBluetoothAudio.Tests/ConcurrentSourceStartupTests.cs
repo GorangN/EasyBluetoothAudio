@@ -36,17 +36,47 @@ public class ConcurrentSourceStartupTests
                 (_, token) => Task.Delay(Timeout.Infinite, token)));
     }
 
+    /// <summary>A healthy first open stays alive until the user asks for a fresh route.</summary>
+    /// <returns>A task completing after the replacement route opens following a transient Windows failure.</returns>
+    [Fact]
+    public async Task Reconnect_PreservesInitialRouteUntilClickAndRecoversAfterTimeout()
+    {
+        var initial = new FakeAudioPlaybackConnection();
+        var timeout = new FakeAudioPlaybackConnection { Result = AudioConnectionResult.TimedOut };
+        var replacement = new FakeAudioPlaybackConnection();
+        var factory = new Mock<IAudioPlaybackConnectionFactory>();
+        factory.SetupSequence(value => value.TryCreate("A")).Returns(initial).Returns(timeout).Returns(replacement);
+        var dispatcher = CreateDispatcher();
+        using var audio = new TestAudioService(dispatcher.Object, [("A", "Phone")], factory.Object);
+        using var source = new DeviceConnectionViewModel(new BluetoothDevice { Id = "A", Name = "Phone", IsConnected = true },
+            audio, dispatcher.Object, new WeakReferenceMessenger(), (_, _) => Task.CompletedTask);
+
+        await source.ConnectAsync();
+
+        Assert.Equal(0, initial.DisposeCount);
+        Assert.True(initial.IsOpen);
+        factory.Verify(value => value.TryCreate("A"), Times.Once);
+
+        await source.ReconnectAsync();
+
+        Assert.True(source.IsConnected);
+        Assert.Equal(1, initial.DisposeCount);
+        Assert.Equal(1, timeout.DisposeCount);
+        Assert.Equal(0, replacement.DisposeCount);
+        Assert.True(replacement.IsOpen);
+        factory.Verify(value => value.TryCreate("A"), Times.Exactly(3));
+    }
+
     /// <summary>Switching a connected source cancels its monitor and ignores queued native loss notifications.</summary>
     /// <returns>A task completing after both source attempts and stale-event assertions.</returns>
     [Fact]
     public async Task SwitchConnectedSource_PreviousSourceCannotRecoverAfterHandoff()
     {
         var first = new FakeAudioPlaybackConnection();
-        var secondInitial = new FakeAudioPlaybackConnection();
         var second = new FakeAudioPlaybackConnection();
         var factory = new Mock<IAudioPlaybackConnectionFactory>();
-        factory.SetupSequence(value => value.TryCreate("A")).Returns(new FakeAudioPlaybackConnection()).Returns(first);
-        factory.SetupSequence(value => value.TryCreate("B")).Returns(secondInitial).Returns(second);
+        factory.Setup(value => value.TryCreate("A")).Returns(first);
+        factory.Setup(value => value.TryCreate("B")).Returns(second);
         var dispatcher = CreateDispatcher();
         using var audio = new TestAudioService(dispatcher.Object, [("A", "Phone"), ("B", "Computer")], factory.Object);
         using var viewModel = CreateViewModel(audio, dispatcher.Object);
@@ -67,10 +97,9 @@ public class ConcurrentSourceStartupTests
         Assert.False(await audio.IsBluetoothDeviceConnectedAsync("A"));
         Assert.True(await audio.IsBluetoothDeviceConnectedAsync("B"));
         Assert.Equal(1, first.DisposeCount);
-        Assert.Equal(1, secondInitial.DisposeCount);
         Assert.Equal(0, second.DisposeCount);
-        factory.Verify(value => value.TryCreate("A"), Times.Exactly(2));
-        factory.Verify(value => value.TryCreate("B"), Times.Exactly(2));
+        factory.Verify(value => value.TryCreate("A"), Times.Once);
+        factory.Verify(value => value.TryCreate("B"), Times.Once);
     }
 
     /// <summary>A pending old source is cancelled before its late native completion can replace the chosen source.</summary>
@@ -86,8 +115,7 @@ public class ConcurrentSourceStartupTests
         var replacement = new FakeAudioPlaybackConnection();
         var factory = new Mock<IAudioPlaybackConnectionFactory>();
         factory.Setup(value => value.TryCreate("A")).Returns(previous);
-        factory.SetupSequence(value => value.TryCreate("B"))
-            .Returns(new FakeAudioPlaybackConnection()).Returns(replacement);
+        factory.Setup(value => value.TryCreate("B")).Returns(replacement);
         var dispatcher = CreateDispatcher();
         using var audio = new TestAudioService(dispatcher.Object, [("A", "Phone"), ("B", "Computer")], factory.Object);
         using var viewModel = CreateViewModel(audio, dispatcher.Object);
@@ -115,6 +143,7 @@ public class ConcurrentSourceStartupTests
             Assert.Equal(1, previous.DisposeCount);
             Assert.Equal(0, replacement.DisposeCount);
             factory.Verify(value => value.TryCreate("A"), Times.Once);
+            factory.Verify(value => value.TryCreate("B"), Times.Once);
         }
         finally
         {
@@ -131,7 +160,7 @@ public class ConcurrentSourceStartupTests
     {
         var current = new FakeAudioPlaybackConnection();
         var factory = new Mock<IAudioPlaybackConnectionFactory>();
-        factory.SetupSequence(value => value.TryCreate("B")).Returns(new FakeAudioPlaybackConnection()).Returns(current);
+        factory.Setup(value => value.TryCreate("B")).Returns(current);
         var dispatcher = CreateDispatcher();
         using var audio = new TestAudioService(dispatcher.Object, [("A", "Phone"), ("B", "Computer")], factory.Object);
         var saved = new AppSettings
@@ -151,6 +180,6 @@ public class ConcurrentSourceStartupTests
         Assert.True(await audio.IsBluetoothDeviceConnectedAsync("B"));
         Assert.Equal(0, current.DisposeCount);
         factory.Verify(value => value.TryCreate("A"), Times.Never);
-        factory.Verify(value => value.TryCreate("B"), Times.Exactly(2));
+        factory.Verify(value => value.TryCreate("B"), Times.Once);
     }
 }

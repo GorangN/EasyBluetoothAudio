@@ -60,7 +60,9 @@ Keep using the music and podcast apps on your phone. EasyBluetoothAudio receives
 
 The dropdown lets you choose which device's Connect, Reconnect, and Disconnect controls are shown. Selecting a device leaves the current audio route unchanged. Connecting or reconnecting another device releases the previous route before opening the new one; one source is active at a time. Playback volume remains controlled by the source device and Windows.
 
-The application uses one process and hands the Windows audio connection over when you connect another source. Automatic recovery is limited to two loss episodes per minute and three open attempts per episode. Manual Connect and Reconnect start a new recovery budget. A successful Windows route is not proof that the remote device has selected this PC for sound output.
+The application uses one process and hands the Windows audio connection over when you connect another source. Automatic recovery is limited to two loss episodes per minute and three open attempts per episode. Manual Connect and Reconnect start a new recovery budget.
+
+After Windows wakes, the app checks whether the connection is still open. If a song or video keeps playing in silence, select this PC on the phone and tap **Reconnect** once. The app gives Windows time to release the old connection and tries up to three times.
 
 On a Mac, connect the paired PC and select it under **System Settings → Sound → Output**. If it is missing, first test the Mac on its own with EasyBluetoothAudio open; reconnect the PC from macOS Bluetooth settings. Re-pairing may be a useful diagnostic step, but this application cannot guarantee the Mac output listing or a particular adapter's simultaneous-source capacity.
 

@@ -1,3 +1,4 @@
+using CommunityToolkit.Mvvm.Messaging;
 using System.Diagnostics;
 using EasyBluetoothAudio.Models;
 using EasyBluetoothAudio.Services.Interfaces;
@@ -7,7 +8,7 @@ namespace EasyBluetoothAudio.ViewModels;
 internal sealed class DeviceConnectionController : IDisposable
 {
     internal const int RetryDelayMs = 3_000;
-    internal const int AutomaticRecoveryAttemptLimit = 3;
+    internal const int RecoveryAttemptLimit = 3;
     private readonly string _deviceId;
     private readonly IAudioService _audioService;
     private readonly IDispatcherService _dispatcher;
@@ -18,13 +19,13 @@ internal sealed class DeviceConnectionController : IDisposable
     private volatile bool _isDisposed;
 
     internal DeviceConnectionController(string deviceId, IAudioService audioService,
-        IDispatcherService dispatcher, Func<int, CancellationToken, Task>? retryDelay = null,
+        IDispatcherService dispatcher, IMessenger messenger, Func<int, CancellationToken, Task>? retryDelay = null,
         TimeProvider? timeProvider = null)
     {
         _deviceId = deviceId;
         _audioService = audioService;
         _dispatcher = dispatcher;
-        _monitor = new DeviceConnectionMonitor(deviceId, audioService);
+        _monitor = new DeviceConnectionMonitor(deviceId, audioService, messenger);
         _retryDelay = retryDelay ?? ((milliseconds, token) => Task.Delay(milliseconds, token));
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
@@ -52,8 +53,7 @@ internal sealed class DeviceConnectionController : IDisposable
             return;
         }
 
-        var primeStartup = !_audioService.HasOtherAudioConnections(_deviceId);
-        await RunStickyConnectAsync(operation, primeStartup);
+        await RunConnectAsync(operation);
     }
 
     internal async Task ReconnectAsync()
@@ -66,40 +66,14 @@ internal sealed class DeviceConnectionController : IDisposable
         var operation = BeginOperation();
         try
         {
-            if (!Apply(operation, () =>
+            if (Apply(operation, () =>
                 {
                     SetState(DeviceConnectionState.Reconnecting);
-                    _audioService.Disconnect(_deviceId, "manual-recover", preserveDisconnectTimestamp: true);
+                    _audioService.Disconnect(_deviceId, "manual-recover");
                 }))
             {
-                return;
+                await RunConnectAsync(operation, RecoveryAttemptLimit);
             }
-
-            var result = await _audioService.ConnectBluetoothAudioAsync(_deviceId, operation.CancellationToken);
-            if (!IsCurrent(operation))
-            {
-                return;
-            }
-
-            if (result == AudioConnectionResult.Connected)
-            {
-                ApplyConnected(operation);
-            }
-            else if (result == AudioConnectionResult.DeniedBySystem)
-            {
-                Apply(operation, () => SetState(DeviceConnectionState.Failed, GetErrorText(result)));
-            }
-            else
-            {
-                var isPresent = await _audioService.IsBluetoothPhysicallyConnectedAsync(_deviceId);
-                Apply(operation, () => SetState(
-                    isPresent ? DeviceConnectionState.RecoverableLoss : DeviceConnectionState.Failed,
-                    isPresent ? "Audio connection failed. Choose Reconnect to try again."
-                        : "Device unavailable. Connect it in Bluetooth settings, then choose Connect."));
-            }
-        }
-        catch (OperationCanceledException) when (!IsCurrent(operation))
-        {
         }
         catch (Exception exception)
         {
@@ -161,10 +135,8 @@ internal sealed class DeviceConnectionController : IDisposable
         return operation;
     }
 
-    private async Task RunStickyConnectAsync(DeviceConnectionOperation operation, bool primeStartup,
-        int maximumAttempts = int.MaxValue)
+    private async Task RunConnectAsync(DeviceConnectionOperation operation, int maximumAttempts = int.MaxValue)
     {
-        var shouldPrime = primeStartup;
         var attemptCount = 0;
         try
         {
@@ -172,33 +144,6 @@ internal sealed class DeviceConnectionController : IDisposable
             {
                 attemptCount++;
                 var result = await _audioService.ConnectBluetoothAudioAsync(_deviceId, operation.CancellationToken);
-                if (!IsCurrent(operation))
-                {
-                    return;
-                }
-
-                if (result == AudioConnectionResult.Connected && shouldPrime)
-                {
-                    shouldPrime = false;
-                    var didPrime = false;
-                    if (!Apply(operation, () =>
-                        {
-                            if (!_audioService.HasOtherAudioConnections(_deviceId))
-                            {
-                                _audioService.Disconnect(_deviceId, "startup-prime", preserveDisconnectTimestamp: true);
-                                didPrime = true;
-                            }
-                        }))
-                    {
-                        return;
-                    }
-
-                    if (didPrime)
-                    {
-                        result = await _audioService.ConnectBluetoothAudioAsync(_deviceId, operation.CancellationToken);
-                    }
-                }
-
                 if (!IsCurrent(operation))
                 {
                     return;
@@ -223,7 +168,7 @@ internal sealed class DeviceConnectionController : IDisposable
                 Apply(operation, () => SetState(DeviceConnectionState.Reconnecting, GetErrorText(result)));
                 if (attemptCount >= maximumAttempts)
                 {
-                    await ApplyAutomaticRecoveryFallbackAsync(operation, "Automatic reconnection failed.");
+                    await ApplyRecoveryFallbackAsync(operation, "Reconnection failed.");
                     return;
                 }
 
@@ -263,11 +208,11 @@ internal sealed class DeviceConnectionController : IDisposable
             {
                 if (recoveryAllowed)
                 {
-                    await RunStickyConnectAsync(operation, primeStartup: false, AutomaticRecoveryAttemptLimit);
+                    await RunConnectAsync(operation, RecoveryAttemptLimit);
                 }
                 else
                 {
-                    await ApplyAutomaticRecoveryFallbackAsync(operation, "Audio connection was interrupted repeatedly.");
+                    await ApplyRecoveryFallbackAsync(operation, "Audio connection was interrupted repeatedly.");
                 }
             }
         }
@@ -284,7 +229,7 @@ internal sealed class DeviceConnectionController : IDisposable
         }
     }
 
-    private async Task ApplyAutomaticRecoveryFallbackAsync(DeviceConnectionOperation operation, string message)
+    private async Task ApplyRecoveryFallbackAsync(DeviceConnectionOperation operation, string message)
     {
         var isPresent = await _audioService.IsBluetoothPhysicallyConnectedAsync(_deviceId);
         Apply(operation, () =>

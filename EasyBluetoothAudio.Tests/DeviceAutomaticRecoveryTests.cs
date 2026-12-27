@@ -1,4 +1,5 @@
 using CommunityToolkit.Mvvm.Messaging;
+using EasyBluetoothAudio.Messages;
 using EasyBluetoothAudio.Models;
 using EasyBluetoothAudio.Services.Interfaces;
 using EasyBluetoothAudio.ViewModels;
@@ -6,9 +7,10 @@ using Moq;
 
 namespace EasyBluetoothAudio.Tests;
 
-/// <summary>Checks bounded source recovery, monotonic budget expiry, and safe additional-source setup.</summary>
+/// <summary>Checks bounded source recovery, monotonic budget expiry, and user recovery.</summary>
 public class DeviceAutomaticRecoveryTests
 {
+    private readonly IMessenger _messenger = new WeakReferenceMessenger();
     private readonly Mock<IAudioService> _audio = new();
     private readonly Mock<IDispatcherService> _dispatcher = new();
 
@@ -25,13 +27,58 @@ public class DeviceAutomaticRecoveryTests
         Func<int, CancellationToken, Task>? retryDelay = null)
     {
         return new DeviceConnectionViewModel(new BluetoothDevice { Id = "A", Name = "Phone", IsConnected = true },
-            _audio.Object, _dispatcher.Object, new WeakReferenceMessenger(),
+            _audio.Object, _dispatcher.Object, _messenger,
             retryDelay ?? ((_, _) => Task.CompletedTask), timeProvider);
     }
 
     private void RaiseLoss()
     {
         _audio.Raise(service => service.ConnectionLost += null, new DeviceConnectionLostEventArgs("A"));
+    }
+
+    /// <summary>Resume only repairs a closed route and ignores wake notifications after disconnect.</summary>
+    [Fact]
+    public async Task Resume_ChecksCurrentRouteAndRecoversOnlyMissingConnection()
+    {
+        using var source = CreateSource();
+        await source.ConnectAsync();
+        _audio.Invocations.Clear();
+        _audio.SetupSequence(service => service.IsBluetoothDeviceConnectedAsync("A"))
+            .ReturnsAsync(true)
+            .ReturnsAsync(false);
+
+        _messenger.Send(new SystemResumedMessage());
+        _audio.Verify(service => service.Disconnect("A", It.IsAny<string>(), It.IsAny<bool>()), Times.Never);
+
+        _messenger.Send(new SystemResumedMessage());
+        Assert.True(source.IsConnected);
+        _audio.Verify(service => service.Disconnect("A", "resume-detected-loss", false), Times.Once);
+        source.Disconnect();
+        _messenger.Send(new SystemResumedMessage());
+        _audio.Verify(service => service.IsBluetoothDeviceConnectedAsync("A"), Times.Exactly(2));
+        _audio.Verify(service => service.ConnectBluetoothAudioAsync("A", It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    /// <summary>A late wake check and a duplicate loss event cannot tear down the newly recovered route.</summary>
+    [Fact]
+    public async Task Resume_LateClosedResultDoesNotReplaceNewConnection()
+    {
+        using var source = CreateSource();
+        await source.ConnectAsync();
+        _audio.Invocations.Clear();
+        var pending = new TaskCompletionSource<bool>();
+        _audio.SetupSequence(service => service.IsBluetoothDeviceConnectedAsync("A"))
+            .Returns(pending.Task)
+            .ReturnsAsync(false)
+            .ReturnsAsync(true);
+
+        _messenger.Send(new SystemResumedMessage());
+        RaiseLoss();
+        pending.SetResult(false);
+        RaiseLoss();
+
+        Assert.True(source.IsConnected);
+        _audio.Verify(service => service.ConnectBluetoothAudioAsync("A", It.IsAny<CancellationToken>()), Times.Once);
     }
 
     /// <summary>Successful short-lived reopens do not erase the repeated-interruption budget.</summary>
@@ -166,10 +213,10 @@ public class DeviceAutomaticRecoveryTests
 
         Assert.False(source.IsBusy);
         Assert.True(source.ReconnectCommand.CanExecute(null));
-        Assert.Contains("Automatic reconnection failed", source.ErrorText);
+        Assert.Contains("Reconnection failed", source.ErrorText);
         Assert.Equal([DeviceConnectionController.RetryDelayMs, DeviceConnectionController.RetryDelayMs], delays);
         _audio.Verify(service => service.ConnectBluetoothAudioAsync("A", It.IsAny<CancellationToken>()),
-            Times.Exactly(DeviceConnectionController.AutomaticRecoveryAttemptLimit));
+            Times.Exactly(DeviceConnectionController.RecoveryAttemptLimit));
     }
 
     /// <summary>Paused recovery guides a missing physical source to a full Connect instead of a route recycle.</summary>
@@ -187,33 +234,5 @@ public class DeviceAutomaticRecoveryTests
         Assert.False(source.ReconnectCommand.CanExecute(null));
         Assert.True(source.ConnectCommand.CanExecute(null));
         Assert.Contains("Bluetooth settings", source.ErrorText);
-    }
-
-    /// <summary>A peer route managed at the start prevents additional-source startup recycling.</summary>
-    [Fact]
-    public async Task Connect_ExistingManagedPeerSkipsStartupPrimeEvenIfPeerIsLaterReleased()
-    {
-        _audio.SetupSequence(service => service.HasOtherAudioConnections("A")).Returns(true).Returns(false);
-        using var source = CreateSource();
-
-        await source.ConnectAsync();
-
-        Assert.True(source.IsConnected);
-        _audio.Verify(service => service.ConnectBluetoothAudioAsync("A", It.IsAny<CancellationToken>()), Times.Once);
-        _audio.Verify(service => service.Disconnect("A", "startup-prime", true), Times.Never);
-    }
-
-    /// <summary>A peer appearing while the source opens also prevents the optional startup recycle.</summary>
-    [Fact]
-    public async Task Connect_PeerAppearingDuringOpenSkipsStartupPrime()
-    {
-        _audio.SetupSequence(service => service.HasOtherAudioConnections("A")).Returns(false).Returns(true);
-        using var source = CreateSource();
-
-        await source.ConnectAsync();
-
-        Assert.True(source.IsConnected);
-        _audio.Verify(service => service.ConnectBluetoothAudioAsync("A", It.IsAny<CancellationToken>()), Times.Once);
-        _audio.Verify(service => service.Disconnect("A", "startup-prime", true), Times.Never);
     }
 }
